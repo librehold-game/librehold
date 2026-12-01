@@ -1,6 +1,6 @@
 # The server image: the Go binary plus both web builds.
 
-FROM --platform=$BUILDPLATFORM node:26.13.0@sha256:6d2c7d5d074bf72f81ddc252b4fbb5d625bc028eeda49cb4b8c2ff8eda1ee617 AS web
+FROM --platform=$BUILDPLATFORM node:26.13.1@sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996 AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci
