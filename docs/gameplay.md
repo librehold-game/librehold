@@ -226,8 +226,11 @@ The world is populated by bots that play like humans (`server/internal/game/bot_
   The rate it pays (`botTradeRate`) climbs with need: 1.15 units of spare per unit wanted just past that threshold, up
   to 1.40 when the resource is nearly gone, so a starving village bids harder than a comfortable one; the reserved
   share comes out of the village like a human's. A bot takes any board post that gives a resource it is comparably
-  short of and asks for one it can spare, paying no more than `botTradeMaxCost` per unit received and checked against
-  its free merchants, batch affordability included. It keeps one post per village, and **withdraws** it
+  short of and asks for one it can spare, paying no more than `botTradeMaxCost` per unit received from another bot
+  and never more than 1:1 for a player's post (`botTradeMaxCostFromHuman`) — two bots paying each other above 1:1
+  closes each one's own shortage, but a player's post is not that, and paying it over 1:1 would let a player farm the
+  spread between two bots for about 2.4× a round trip. Every take is checked against its free merchants, batch
+  affordability included. It keeps one post per village, and **withdraws** it
   (`CancelTradeOffer`) once the situation behind it changed: it is now shortest of what it was offering, it no longer
   needs what it asked for, or the village became balanced. On instant worlds only a share of the bots trade
   (`BotConfig.ShortTradeChance`), where every minute counts. The board itself is a map, so its iteration order varies

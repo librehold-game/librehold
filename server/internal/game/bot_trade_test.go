@@ -1,6 +1,7 @@
 package game_test
 
 import (
+	"fmt"
 	"testing"
 
 	"librehold/internal/game"
@@ -417,5 +418,145 @@ func TestBotPostsArePricedByNeed(t *testing.T) {
 	// The worst a bot posts at stays under what a bot will pay as a taker, or its own posts would price themselves out.
 	if dear > 1.25*1.25 {
 		t.Fatalf("a post at %.3f exceeds botTradeMaxCost and no bot would take it", dear)
+	}
+}
+
+// marketBotsWorld: a human with a market and `bots` bots beside it, each with a market and a big storehouse.
+// Production is off on both sides so a test can count resources exactly: only a trade moves them. The bots are
+// taken offline, so no session fires mid-advance and the test drives PlanTrading itself.
+func marketBotsWorld(t *testing.T, seed uint32, bots int) (*gametest.MemWorld, *game.Village, []*game.Village) {
+	t.Helper()
+	failOnBotErrors(t)
+	cfg := game.DefaultWorldConfig
+	cfg.BotCount, cfg.BeginnerProtectionDays = bots, 0
+	cfg.MapSize = 30 // dense, so every post is inside every delivery limit
+	cfg.HumanModifiers.Resources, cfg.BotModifiers.Resources = 0, 0
+	w, human := gametest.NewWorldWithHuman(seed, cfg)
+	human.Buildings[game.BMarket], human.Buildings[game.BStorage] = 10, 20
+	game.RecomputePoints(human)
+	out := make([]*game.Village, 0, bots)
+	for i := range bots {
+		id := game.PlayerID(fmt.Sprintf("bot_%d", i))
+		w.Unschedule("session:" + id)
+		w.Brain(id).Online = false
+		v := game.PlayerVillages(w, id)[0]
+		v.Buildings[game.BMarket], v.Buildings[game.BStorage] = 10, 20
+		game.RecomputePoints(v)
+		out = append(out, v)
+	}
+	return w, human, out
+}
+
+// TestBotsPayAtMostOneForOneOnAPlayersPost: a bot may overpay another bot, because both are paying to fix their own
+// worst shortage and the spread between them is what brings a starving village and a rich one together. It may not
+// overpay a player: two bots at the two ends of that spread would otherwise be farmed for the difference.
+func TestBotsPayAtMostOneForOneOnAPlayersPost(t *testing.T) {
+	// taken posts the human's iron for `rate` times as much wood and reports whether the bot picked it up.
+	taken := func(t *testing.T, rate float64) bool {
+		t.Helper()
+		w, human, bots := marketBotsWorld(t, 5, 1)
+		human.Resources = game.Resources{Wood: 20000, Clay: 20000, Iron: 20000}
+		game.TouchVillages(w, "bot_0")
+		game.TouchVillages(w, "h1")
+		bots[0].Resources = game.Resources{Wood: 9000, Clay: 4000, Iron: 20}
+		o, err := game.CreateTradeOffer(w, "h1", game.TradeOfferInput{
+			OriginID: human.ID, Give: game.Resources{Iron: 1000}, Want: game.Resources{Wood: 1000 * rate},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		game.PlanTrading(w, "bot_0", bots[0])
+		return w.TradeOffer(o.ID) == nil
+	}
+	for _, rate := range []float64{0.8, 1.0, 1.1, 1.15, 1.25, 1.4, 1.5625, 2.0} {
+		got := taken(t, rate)
+		if want := rate <= 1; got != want {
+			t.Fatalf("a player's post at %.4f: taken %v, want %v", rate, got, want)
+		}
+	}
+
+	// Bot to bot keeps the wider ceiling. bot_0 is short of iron and posts wood for it; bot_1 is short of wood and
+	// rich in iron, so it pays the rate bot_0 asks — which is above 1:1.
+	w, human, bots := marketBotsWorld(t, 5, 2)
+	human.Resources = game.Resources{Wood: 20000, Clay: 20000, Iron: 20000}
+	game.TouchVillages(w, "bot_0")
+	game.TouchVillages(w, "bot_1")
+	bots[0].Resources = game.Resources{Wood: 9000, Clay: 4000, Iron: 20}
+	bots[1].Resources = game.Resources{Wood: 20, Clay: 4000, Iron: 9000}
+	game.PlanTrading(w, "bot_0", bots[0])
+	offers := w.AllTradeOffers()
+	if len(offers) != 1 {
+		t.Fatalf("bot_0 should have posted one deal, got %d", len(offers))
+	}
+	if rate := game.SumResources(offers[0].Want) / game.SumResources(offers[0].Give); rate <= 1 {
+		t.Fatalf("setup wants a bot post above 1:1, got %.4f", rate)
+	}
+	game.PlanTrading(w, "bot_1", bots[1])
+	if len(w.AllTradeOffers()) != 0 {
+		t.Fatal("a bot must still take another bot's post above 1:1")
+	}
+}
+
+// TestRoundTripThroughTwoBotsNeverGains is the abuse check: a player trades with one bot and then the other, each
+// time at the best rate the market will take. Whatever the rate, the player must not end up with more than it began
+// with. Before bots were held to 1:1 on a player's post, the spread between what a bot pays and what it asks paid
+// about 2.4x a round trip.
+func TestRoundTripThroughTwoBotsNeverGains(t *testing.T) {
+	for _, rate := range []float64{0.8, 1.0, 1.15, 1.25, 1.4, 1.5625, 2.0, 3.0} {
+		t.Run(fmt.Sprintf("rate %.4f", rate), func(t *testing.T) {
+			w, human, bots := marketBotsWorld(t, 5, 2)
+			// The human has iron and no wood; bot_0 is short of iron and rich in wood, bot_1 the other way round.
+			human.Resources = game.Resources{Wood: 0, Clay: 0, Iron: 1000}
+			game.TouchVillages(w, "bot_0")
+			game.TouchVillages(w, "bot_1")
+			game.TouchVillages(w, "h1")
+			bots[0].Resources = game.Resources{Wood: 9000, Clay: 4000, Iron: 20}
+			bots[1].Resources = game.Resources{Wood: 20, Clay: 4000, Iron: 9000}
+			// held counts what the human holds plus what its live posts have set aside.
+			held := func() float64 {
+				total := game.SumResources(human.Resources)
+				for _, o := range w.AllTradeOffers() {
+					if o.FromID == "h1" {
+						total += game.SumResources(o.Give)
+					}
+				}
+				return total
+			}
+			start := held()
+
+			// Leg one: hand the iron over and ask for `rate` times as much wood.
+			if _, err := game.CreateTradeOffer(w, "h1", game.TradeOfferInput{
+				OriginID: human.ID, Give: game.Resources{Iron: 1000}, Want: game.Resources{Wood: 1000 * rate},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for i, b := range bots {
+				game.PlanTrading(w, game.PlayerID(fmt.Sprintf("bot_%d", i)), b)
+			}
+			if err := gametest.Advance(w, w.Now()+12*game.MsPerHour); err != nil {
+				t.Fatal(err)
+			}
+
+			// Leg two: hand back every stick of wood and ask for `rate` times as much iron.
+			game.TouchVillages(w, "h1")
+			wood := human.Resources.Wood
+			if wood > 0 {
+				if _, err := game.CreateTradeOffer(w, "h1", game.TradeOfferInput{
+					OriginID: human.ID, Give: game.Resources{Wood: wood}, Want: game.Resources{Iron: wood * rate},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for i, b := range bots {
+					game.PlanTrading(w, game.PlayerID(fmt.Sprintf("bot_%d", i)), b)
+				}
+				if err := gametest.Advance(w, w.Now()+12*game.MsPerHour); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if got := held(); got > start {
+				t.Fatalf("a round trip at %.4f ended with %.1f, started with %.1f", rate, got, start)
+			}
+		})
 	}
 }

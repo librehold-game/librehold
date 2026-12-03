@@ -30,9 +30,27 @@ const (
 	botTradeRateMax = 1.40
 )
 
-// botTradeMaxCost is the worst rate a bot accepts, in units paid per unit received. A post priced at the
-// travelling trader's ratio costs 1/ratio, and a little slack above that keeps fair posts acceptable.
-const botTradeMaxCost = 1.25 * 1.25
+// botTradeMaxCost is the worst rate a bot accepts from another bot, in units paid per unit received. A post priced
+// at the travelling trader's ratio costs 1/ratio, and a little slack above that keeps fair posts acceptable.
+//
+// It applies to bot posts only. Two bots paying each other above 1:1 is the spread that brings a village starving of
+// iron and one starving of wood together, and both are paying to fix their own worst shortage. A player's post is
+// not that: a player can put up whatever the market will take, so a bot paying over 1:1 for it is a tap. Two bots at
+// the two ends of the spread would otherwise hand a player about 2.4x a round trip without a fight, so a player's
+// post is worth no more than what it says on the tin — 1:1, unit for unit.
+const (
+	botTradeMaxCost          = 1.25 * 1.25
+	botTradeMaxCostFromHuman = 1.0
+)
+
+// botTradeMaxCostFrom is the worst rate a bot accepts on one post: the wide ceiling for a bot's own post, 1:1 for a
+// player's. It reads the poster's id rather than the player record, so the check costs no query on the board scan.
+func botTradeMaxCostFrom(o *TradeOffer) float64 {
+	if IsHumanID(o.FromID) {
+		return botTradeMaxCostFromHuman
+	}
+	return botTradeMaxCost
+}
 
 // boardOffers is every offer in a stable order. AllTradeOffers is map-ordered, so a planner that picks "the first"
 // or "the cheapest" of a set of equally good deals would pick a different one between two runs of the same world;
@@ -258,9 +276,10 @@ func takeBoardOffer(w World, botID PlayerID, v *Village) bool {
 			continue
 		}
 		// value = what we pay per unit we receive. Bots post between botTradeRateMin and botTradeRateMax, and humans
-		// price however they like; botTradeMaxCost is the worst rate still worth taking.
+		// price however they like; botTradeMaxCostFrom is the worst rate still worth taking, and it is 1:1 for a
+		// player's post so the spread between two bots cannot be farmed.
 		value := wantTotal / giveTotal
-		if value > botTradeMaxCost {
+		if value > botTradeMaxCostFrom(o) {
 			continue
 		}
 		picks = append(picks, pick{offer: o, value: value})
